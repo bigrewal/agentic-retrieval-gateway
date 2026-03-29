@@ -1,0 +1,34 @@
+syntax = "proto3";
+
+package agentic_retrieval;
+
+message IngestDocumentRequest {
+    bytes document = 1;
+    string filename = 2;
+    map<string, string> metadata = 3;
+}
+
+message IngestDocumentResponse {
+    string job_id = 1;
+}
+
+message GetJobStatusRequest {
+    string job_id = 1;
+}
+
+message GetJobStatusResponse {
+    enum JobStatus {
+        UNKNOWN = 0;
+        PENDING = 1;
+        IN_PROGRESS = 2;
+        COMPLETED = 3;
+        FAILED = 4;
+    }
+    JobStatus status = 1;
+    optional string error_message = 2;
+}
+
+service IngestService {
+    rpc IngestDocument(IngestDocumentRequest) returns (IngestDocumentResponse);
+    rpc GetJobStatus(GetJobStatusRequest) returns (GetJobStatusResponse);
+}

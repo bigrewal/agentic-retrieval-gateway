@@ -1,0 +1,17 @@
+[package]
+name = "retriever"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+protos = { path = "../protos" }
+common = { path = "../common" }
+sqlx = { version = "0.8.6", features = ["runtime-tokio", "tls-rustls", "postgres", "uuid"] }
+tonic = { version = "0.14.5", features = ["transport"] }
+prost = "0.14.3"
+uuid = { version = "1.22.0", features = ["v4"] }
+tracing = "0.1.44"
+pgvector = { version = "0.4", features = ["sqlx"] }
+async-trait = "0.1.89"
+
+

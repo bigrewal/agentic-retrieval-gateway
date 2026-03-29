@@ -1,0 +1,17 @@
+syntax = "proto3";
+
+package agentic_retrieval;
+
+message ChatMessage {
+    string conversation_id = 1;
+    string user_message = 2;
+}
+
+message ChatResponse {
+    string conversation_id = 1;
+    string token = 2;
+}
+
+service ChatService {
+    rpc ChatStream(ChatMessage) returns (stream ChatResponse);
+}
