@@ -1,17 +1,23 @@
-use crate::{LLMProvider, ChatStream};
-use protos::agentic_retrieval::ChatMessage;
+use crate::{ChatStream, LLMProvider};
 use common::error::AppError;
 use futures::StreamExt;
+use protos::agentic_retrieval::ChatMessage;
+use reqwest::Client;
 use tokio_stream::wrappers::ReceiverStream;
 
 pub struct XaiGrok {
+    client: Client,
     pub api_key: String,
     pub model: String,
 }
 
 impl XaiGrok {
     pub fn new(api_key: String, model: String) -> Self {
-        Self { api_key, model }
+        Self {
+            client: Client::new(),
+            api_key,
+            model,
+        }
     }
 }
 
@@ -42,7 +48,8 @@ impl LLMProvider for XaiGrok {
             })).collect::<Vec<_>>(),
         });
 
-        let response = reqwest::Client::new()
+        let response = self
+            .client
             .post("https://api.x.ai/v1/chat/completions")
             .bearer_auth(&self.api_key)
             .json(&body)
@@ -53,7 +60,10 @@ impl LLMProvider for XaiGrok {
         if !response.status().is_success() {
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
-            return Err(AppError::Internal(format!("xAI API error: {} - {}", status, text)));
+            return Err(AppError::Internal(format!(
+                "xAI API error: {} - {}",
+                status, text
+            )));
         }
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<String, String>>(32);
@@ -77,7 +87,8 @@ impl LLMProvider for XaiGrok {
                             return;
                         }
                         if let Ok(chunk) = serde_json::from_str::<StreamChunk>(data) {
-                            if let Some(content) = chunk.choices
+                            if let Some(content) = chunk
+                                .choices
                                 .into_iter()
                                 .next()
                                 .and_then(|c| c.delta.content)

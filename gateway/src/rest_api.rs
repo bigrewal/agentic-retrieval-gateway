@@ -1,14 +1,15 @@
 use axum::{
+    Json, Router,
     extract::{Multipart, Path, State},
     response::sse::{Event, Sse},
     routing::{get, post},
-    Json, Router,
 };
 
+use crate::rag::build_rag_messages;
 use common::embeddings::EmbeddingProvider;
 use futures::StreamExt;
 use llm_orchestrator::LLMProvider;
-use protos::agentic_retrieval::{ChatMessage, IngestDocumentRequest, RetrievalRequest};
+use protos::agentic_retrieval::{IngestDocumentRequest, RetrievalRequest};
 use retriever::retrieve_service::retrieve;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
@@ -17,12 +18,12 @@ use tokio::sync::mpsc;
 use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
-
 pub struct AppState {
     pub pool: Arc<PgPool>,
     pub embedder: Arc<dyn EmbeddingProvider>,
     pub llm_provider: Arc<dyn LLMProvider>,
     pub tx: Arc<mpsc::Sender<(Uuid, IngestDocumentRequest)>>,
+    pub rag_top_k: i32,
 }
 
 #[derive(Deserialize)]
@@ -43,6 +44,10 @@ pub struct ChunkResponse {
 pub struct ChatBody {
     pub conversation_id: String,
     pub message: String,
+    #[serde(default)]
+    pub top_k: Option<i32>,
+    #[serde(default)]
+    pub filters: std::collections::HashMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -53,6 +58,7 @@ pub struct JobIdResponse {
 #[derive(Serialize)]
 pub struct JobStatusResponse {
     pub status: String,
+    pub error_message: Option<String>,
 }
 
 async fn ingest_handler(
@@ -63,14 +69,24 @@ async fn ingest_handler(
     let mut document_bytes = Vec::new();
 
     while let Some(field) = multipart.next_field().await.map_err(|e| {
-        (axum::http::StatusCode::BAD_REQUEST, format!("Multipart error: {}", e))
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            format!("Multipart error: {}", e),
+        )
     })? {
         let name = field.name().unwrap_or("").to_string();
         if name == "file" {
             filename = field.file_name().unwrap_or("upload").to_string();
-            document_bytes = field.bytes().await.map_err(|e| {
-                (axum::http::StatusCode::BAD_REQUEST, format!("Read error: {}", e))
-            })?.to_vec();
+            document_bytes = field
+                .bytes()
+                .await
+                .map_err(|e| {
+                    (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        format!("Read error: {}", e),
+                    )
+                })?
+                .to_vec();
         }
     }
 
@@ -81,14 +97,24 @@ async fn ingest_handler(
         .bind(&filename)
         .execute(state.pool.as_ref())
         .await
-        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {}", e)))?;
+        .map_err(|e| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                format!("DB error: {}", e),
+            )
+        })?;
 
     sqlx::query("INSERT INTO jobs (id, document_id, status) VALUES ($1, $2, 'pending')")
         .bind(Uuid::new_v4())
         .bind(document_id)
         .execute(state.pool.as_ref())
         .await
-        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {}", e)))?;
+        .map_err(|e| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                format!("DB error: {}", e),
+            )
+        })?;
 
     let req = IngestDocumentRequest {
         document: document_bytes,
@@ -98,24 +124,39 @@ async fn ingest_handler(
 
     let _ = state.tx.send((document_id, req)).await;
 
-    Ok(Json(JobIdResponse { job_id: document_id.to_string() }))
+    Ok(Json(JobIdResponse {
+        job_id: document_id.to_string(),
+    }))
 }
 
 async fn job_status_handler(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<JobStatusResponse>, (axum::http::StatusCode, String)> {
-    let uuid = Uuid::parse_str(&id)
-        .map_err(|e| (axum::http::StatusCode::BAD_REQUEST, format!("Invalid ID: {}", e)))?;
+    let uuid = Uuid::parse_str(&id).map_err(|e| {
+        (
+            axum::http::StatusCode::BAD_REQUEST,
+            format!("Invalid ID: {}", e),
+        )
+    })?;
 
-    let row = sqlx::query("SELECT status FROM jobs WHERE document_id = $1")
+    let row = sqlx::query("SELECT status, error_message FROM jobs WHERE document_id = $1")
         .bind(uuid)
         .fetch_one(state.pool.as_ref())
         .await
-        .map_err(|e| (axum::http::StatusCode::NOT_FOUND, format!("Not found: {}", e)))?;
+        .map_err(|e| {
+            (
+                axum::http::StatusCode::NOT_FOUND,
+                format!("Not found: {}", e),
+            )
+        })?;
 
     let status: String = row.get("status");
-    Ok(Json(JobStatusResponse { status }))
+    let error_message: Option<String> = row.get("error_message");
+    Ok(Json(JobStatusResponse {
+        status,
+        error_message,
+    }))
 }
 
 async fn retrieve_handler(
@@ -130,14 +171,22 @@ async fn retrieve_handler(
 
     let chunks = retrieve(&req, state.embedder.as_ref(), state.pool.as_ref())
         .await
-        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("Retrieval error: {}", e)))?;
+        .map_err(|e| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Retrieval error: {}", e),
+            )
+        })?;
 
-    let response: Vec<ChunkResponse> = chunks.iter().map(|c| ChunkResponse {
-        chunk_id: c.chunk_id,
-        text: c.text.clone(),
-        score: c.score,
-        source: c.source.clone(),
-    }).collect();
+    let response: Vec<ChunkResponse> = chunks
+        .iter()
+        .map(|c| ChunkResponse {
+            chunk_id: c.chunk_id,
+            text: c.text.clone(),
+            score: c.score,
+            source: c.source.clone(),
+        })
+        .collect();
 
     Ok(Json(response))
 }
@@ -145,21 +194,37 @@ async fn retrieve_handler(
 async fn chat_handler(
     State(state): State<Arc<AppState>>,
     Json(body): Json<ChatBody>,
-) -> Result<Sse<impl futures::Stream<Item = Result<Event, axum::Error>>>, (axum::http::StatusCode, String)> {
-    let messages = vec![ChatMessage {
-        conversation_id: body.conversation_id,
-        user_message: body.message,
-    }];
+) -> Result<
+    Sse<impl futures::Stream<Item = Result<Event, axum::Error>>>,
+    (axum::http::StatusCode, String),
+> {
+    let req = RetrievalRequest {
+        query: body.message.clone(),
+        top_k: body.top_k.unwrap_or(state.rag_top_k),
+        filters: body.filters,
+    };
 
-    let stream = state.llm_provider.generate(messages)
+    let chunks = retrieve(&req, state.embedder.as_ref(), state.pool.as_ref())
         .await
-        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("LLM error: {}", e)))?;
+        .map_err(|e| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Retrieval error: {}", e),
+            )
+        })?;
 
-    let sse_stream = stream.map(|result| {
-        match result {
-            Ok(token) => Ok(Event::default().data(token)),
-            Err(e) => Ok(Event::default().data(format!("[error] {}", e))),
-        }
+    let messages = build_rag_messages(body.conversation_id, body.message, &chunks);
+
+    let stream = state.llm_provider.generate(messages).await.map_err(|e| {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!("LLM error: {}", e),
+        )
+    })?;
+
+    let sse_stream = stream.map(|result| match result {
+        Ok(token) => Ok(Event::default().data(token)),
+        Err(e) => Ok(Event::default().data(format!("[error] {}", e))),
     });
 
     Ok(Sse::new(sse_stream))
@@ -175,7 +240,5 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/jobs/{job_id}", get(job_status_handler))
         .with_state(state);
 
-    Router::new()
-        .nest("/api", api)
-        .layer(cors)
-}   
+    Router::new().nest("/api", api).layer(cors)
+}
